@@ -1,0 +1,104 @@
+# Builds an unsigned (ad hoc) Husk.ipa for sideloading, on GitHub's macOS runners.
+#
+# Fast path: only the app is compiled. QEMU, ANGLE, MoltenVK, the PS4 layer, the guest kernel, the
+# firmware, the Java runtime and Android's system files are taken from the upstream 3.4 release IPA,
+# whose native code is the same as this branch's (only Swift files differ). Those take hours to build
+# from source; this takes minutes. The upstream IPA is pinned by its SHA-256.
+#
+# The IPA goes to the run's artifacts and to a Release on this fork. SideStore signs it at install.
+name: Build Husk IPA
+
+on:
+  push:
+    branches: ['fix/**', 'mj/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      UPSTREAM_IPA_URL: https://github.com/Leviidev/Husk/releases/download/3.4/Husk.ipa
+      UPSTREAM_IPA_SHA256: 3907f099d91411c24d703d825276102d2ba213c628cd6701fb977c25fe398fab
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use the newest Xcode on the runner
+        run: |
+          ls -d /Applications/Xcode*.app
+          X="$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
+          sudo xcode-select -s "$X/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
+
+      - name: Install xcodegen and qemu-img
+        run: brew install xcodegen qemu
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/rppairing-ios/target
+          key: rppairing-${{ runner.os }}-${{ hashFiles('src/rppairing-ios/Cargo.lock') }}
+
+      - name: Build libhusk_rppairing (Rust, statically linked into the app)
+        run: |
+          rustup target add aarch64-apple-ios
+          ./scripts/build_rppairing_ios.sh
+          # The script regenerates a licence notice; keep the tree clean so the build is stamped with this commit.
+          git checkout -- src/app/Husk/Resources/legal || true
+
+      - name: Stage prebuilt native parts from the upstream IPA
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/upstream.ipa" "$UPSTREAM_IPA_URL"
+          echo "$UPSTREAM_IPA_SHA256  $RUNNER_TEMP/upstream.ipa" | shasum -a 256 -c
+          rm -rf "$RUNNER_TEMP/up" && mkdir "$RUNNER_TEMP/up"
+          unzip -q "$RUNNER_TEMP/upstream.ipa" -d "$RUNNER_TEMP/up"
+          A="$RUNNER_TEMP/up/Payload/Husk.app"
+          BIOS=third_party/build/qemu-10.0.12-utm/pc-bios
+          mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib guests/phase0 "$BIOS" build/android-system build/java-runtime
+          cp "$A/Frameworks/libqemu-aarch64-softmmu.dylib" build/ios-arm64/lib/
+          cp "$A/Frameworks/libhuskps4.dylib" build/ios-arm64/lib/
+          cp "$A/Frameworks/libANGLE-shared.dylib" build/ios-arm64/sysroot/lib/
+          rm -rf build/ios-arm64/lib/MoltenVK.xcframework
+          xcodebuild -create-xcframework -framework "$A/Frameworks/MoltenVK.framework" \
+            -output build/ios-arm64/lib/MoltenVK.xcframework
+          cp "$A/vmlinuz-virt" "$A/initramfs-virt" guests/phase0/
+          cp "$A"/pc-bios/* "$BIOS/"
+          bzip2 -c "$A/edk2-aarch64-code.fd" > "$BIOS/edk2-aarch64-code.fd.bz2"
+          rsync -a "$A/android-system/" build/android-system/
+          rsync -a "$A/java-runtime/" build/java-runtime/
+          ls -la build/ios-arm64/lib build/ios-arm64/sysroot/lib guests/phase0
+
+      - name: Build the app and package the IPA
+        run: |
+          DD="$RUNNER_TEMP/husk_ipa" ./scripts/package_ipa.sh "$GITHUB_WORKSPACE/Husk.ipa" || {
+            echo "---- last errors ----"; grep -E "error:" "$RUNNER_TEMP/husk_ipa/build.log" | head -40; exit 1; }
+          ls -la Husk.ipa
+          shasum -a 256 Husk.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Husk-ipa
+          path: Husk.ipa
+          compression-level: 0
+
+      - name: Publish a release on this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="husk-3.4-lowmem-b${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" Husk.ipa --target "$GITHUB_SHA" \
+            --title "Husk 3.4 low-memory build ${GITHUB_RUN_NUMBER}" \
+            --notes "Husk 3.4 (build 150) with the Android download memory fix. Commit ${GITHUB_SHA}. Unsigned; install with SideStore."
