@@ -536,6 +536,7 @@ final class GuestImage: ObservableObject {
 
     func download() {
         if case .downloading = state { return }
+        if adoptHandPlacedImage() { return }
         state = .downloading(progress: 0, received: 0, total: 0)
         HuskLog.log("guest", "downloading guest image from \(Self.imageURL.absoluteString)")
 
@@ -546,6 +547,47 @@ final class GuestImage: ObservableObject {
         // could not reach the release.
         task = session.downloadTask(with: manifest?.imageURL ?? Self.imageURL)
         task?.resume()
+    }
+
+    /// The system image, downloaded some other way and put in Husk's folder.
+    ///
+    /// The download in the app cannot resume. URLSession keeps no resume data
+    /// for a process that was killed, and removeStaleDownloads() clears what
+    /// the dead run left behind, so every failure near the end of two gigabytes
+    /// started again from zero (#251, #282, #75). Safari resumes a broken
+    /// download, and so do most download managers. Someone whose phone kept
+    /// losing this one can fetch the release asset there -- the name the
+    /// manifest gives, vda-v12.qcow2 today -- put it in Files > On My iPhone >
+    /// Husk and press Download Android: it is used in place of the network.
+    ///
+    /// Nothing about it is trusted more than a download. It is hashed with the
+    /// same DigestWriter and handed to finished(), which checks the digest
+    /// against the manifest, the qcow2 header and the size, and moves it into
+    /// place -- so the copy in Husk's folder is gone once it is installed. Only
+    /// the release's own file names are looked for, so a stray image of another
+    /// generation is never picked up. The snapshot parts are found the same way
+    /// by SnapshotFetcher.
+    private func adoptHandPlacedImage() -> Bool {
+        let names = [manifest?.image.file, "vda-\(Self.imageVersion).qcow2"].compactMap { $0 }
+        guard let url = names.map({ documents.appendingPathComponent($0) })
+            .first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { return false }
+        state = .installing
+        HuskLog.log("guest", "found \(url.lastPathComponent) in Husk's folder; installing it instead of downloading")
+        Task {
+            // The digest is only checked against a manifest, and the pins the
+            // snapshot needs come from it, so wait for one if launch has not
+            // fetched it yet. Offline, the header and size checks still apply.
+            if self.manifest == nil, let m = await GuestManifest.fetch() {
+                self.manifest = m
+                self.snapshotPinsToRecord = m.snapshot
+            }
+            let path = url.path
+            let digest = await Task.detached(priority: .userInitiated) {
+                DigestWriter.ofFile(at: path)
+            }.value
+            self.finished(tempURL: url, digest: digest)
+        }
+        return true
     }
 
     /// Fetch the pre-booted machine on demand, reporting progress like any other
@@ -1066,6 +1108,18 @@ private final class SnapshotFetcher: NSObject, URLSessionDownloadDelegate {
             session.finishTasksAndInvalidate()
             return
         }
+        // A part already in Husk's folder, fetched some other way, is joined as
+        // it is instead of downloaded again (see GuestImage.adoptHandPlacedImage).
+        // Off this thread, because start() can be called on the main one and a
+        // gigabyte is not something to copy while the UI waits.
+        let name = urls[index].lastPathComponent
+        let local = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: local.path) {
+            HuskLog.log("guest", "using \(name) from Husk's folder instead of downloading it")
+            DispatchQueue.global(qos: .userInitiated).async { self.append(local) }
+            return
+        }
         HuskLog.log("guest", "fetching snapshot part \(index + 1) of \(urls.count)")
         session.downloadTask(with: urls[index]).resume()
     }
@@ -1087,6 +1141,14 @@ private final class SnapshotFetcher: NSObject, URLSessionDownloadDelegate {
                + (downloadTask.originalRequest?.url?.lastPathComponent ?? "a snapshot part"))
             return
         }
+        append(location)
+    }
+
+    /// Add one part to the staged archive, then move on to the next.
+    ///
+    /// The part is deleted once it is in, which is what frees a hand-placed one.
+    /// On failure it is left where it was.
+    private func append(_ location: URL) {
         do {
             let input = try FileHandle(forReadingFrom: location)
             defer { try? input.close() }
