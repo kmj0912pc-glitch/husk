@@ -104,6 +104,23 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           ls -la build/ios-arm64/lib build/ios-arm64/sysroot/lib guests/phase0
 
+      # StikJIT.xcframework was built with Swift 6.4, whose module interface writes `Module::Type`. The newest Xcode on
+      # the Intel runner is 26.3 (Swift 6.2), which cannot parse that, so the interface is rewritten to the older
+      # `Module.Type` spelling before the build. Only the interface text changes; the binary and its ABI do not, and the
+      # app's own copy drops Modules/ anyway. The module and its main enum are both called StikJIT, so
+      # `StikJIT::StikJIT.StikJIT::X` becomes `StikJIT.X` and other `StikJIT::` qualifiers are dropped, rather than
+      # turned into `StikJIT.`, which the older compiler would read as the enum.
+      - name: Rewrite StikJIT's module interface for Swift 6.2
+        run: |
+          set -euo pipefail
+          for f in src/app/Frameworks/StikJIT.xcframework/ios-arm64/StikJIT.framework/Modules/StikJIT.swiftmodule/*.swiftinterface; do
+            sed -E -i '' -e 's/StikJIT::StikJIT\.StikJIT::/StikJIT./g' -e 's/StikJIT:://g' \
+              -e 's/([A-Za-z_][A-Za-z0-9_]*)::/\1./g' "$f"
+            # Not a source change, so the build is not stamped -dirty for it.
+            git update-index --assume-unchanged "$f"
+            if grep -n '::' "$f"; then echo "module selectors left in $f" >&2; exit 1; fi
+          done
+
       - name: Build the app and package the IPA
         run: |
           DD="$RUNNER_TEMP/husk_ipa" ./scripts/package_ipa.sh "$GITHUB_WORKSPACE/Husk.ipa" || {
