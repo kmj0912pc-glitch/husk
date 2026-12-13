@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 120
     env:
       UPSTREAM_IPA_URL: https://github.com/Leviidev/Husk/releases/download/3.4/Husk.ipa
