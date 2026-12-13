@@ -151,11 +151,15 @@ enum BundleUnpacker {
             var inflate: OutputFilter?
             if method == 8 { inflate = try OutputFilter(.decompress, using: .zlib) { data in if let data { try out.write(contentsOf: data) } } }
             var left = compressed
+            // A pool per chunk, so the autoreleased NSData from read(upToCount:) is freed per chunk, not when the whole
+            // file is done (see DigestWriter.ofFile; #251, #282). An OBB can be gigabytes.
             while left > 0 {
-                let chunk = Int(min(left, 4 << 20))
-                guard let data = try file.read(upToCount: chunk), !data.isEmpty else { throw Failure.notAZip }
-                if let inflate { try inflate.write(data) } else { try out.write(contentsOf: data) }
-                left -= UInt64(data.count)
+                try autoreleasepool { () throws -> Void in
+                    let chunk = Int(min(left, 4 << 20))
+                    guard let data = try file.read(upToCount: chunk), !data.isEmpty else { throw Failure.notAZip }
+                    if let inflate { try inflate.write(data) } else { try out.write(contentsOf: data) }
+                    left -= UInt64(data.count)
+                }
             }
             try inflate?.finalize()
             if method == 8, let written = try? out.offset(), written != uncompressed {

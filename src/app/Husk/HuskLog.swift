@@ -376,4 +376,50 @@ enum HuskLog {
     static func logFootprint(_ tag: String) {
         husk_ios_jit_log_footprint(tag)
     }
+
+    /// The same two figures as logFootprint, written by log() instead of from C.
+    ///
+    /// For the places that stream a gigabyte or more through memory (#251, #282, #75, #128, #80). A jetsam kill is a
+    /// SIGKILL, so the only evidence of one is the last line that reached husk.log, and log() writes with write(2)
+    /// before it returns. The C logger goes through the stderr pipe and its reader thread, so the lines written just
+    /// before the kill -- the ones that matter here -- can still be sitting in the pipe when the process dies.
+    static func logMemory(_ what: String) {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        let phys = kr == KERN_SUCCESS ? "\(info.phys_footprint >> 20) MiB" : "?"
+        log("mem", "\(what): phys \(phys), available-before-jetsam \(os_proc_available_memory() >> 20) MiB")
+    }
+
+    /// logMemory() at the start, every `step` bytes and at the end of a long streamed read.
+    ///
+    /// If the loop holds on to what it reads, available-before-jetsam falls by `step` between two lines and the log
+    /// stops when it reaches zero. If it does not, the figure stays flat from start to done.
+    struct StreamMeter {
+        private let tag: String
+        private let step: Int64
+        private var next: Int64
+        private(set) var bytes: Int64 = 0
+
+        init(_ tag: String, every step: Int64 = 256 << 20) {
+            self.tag = tag
+            self.step = step
+            self.next = step
+            HuskLog.logMemory("\(tag) start")
+        }
+
+        mutating func add(_ n: Int) {
+            bytes += Int64(n)
+            while bytes >= next {
+                HuskLog.logMemory("\(tag) \(next >> 20) MiB")
+                next += step
+            }
+        }
+
+        func done() { HuskLog.logMemory("\(tag) done, \(bytes >> 20) MiB") }
+    }
 }
