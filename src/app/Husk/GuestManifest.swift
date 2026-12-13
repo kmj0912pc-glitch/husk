@@ -165,9 +165,29 @@ final class DigestWriter {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
         let writer = DigestWriter()
-        while let chunk = try? handle.read(upToCount: 4 << 20), !chunk.isEmpty {
-            writer.update(chunk)
+        var meter = HuskLog.StreamMeter("sha256 \((path as NSString).lastPathComponent)")
+        // Each chunk in its own autorelease pool (#251, #282, #75, #128, #80).
+        //
+        // On Darwin FileHandle.read(upToCount:) returns an autoreleased NSData,
+        // and this loop runs start to finish inside one URLSession delegate
+        // callback (or one detached task), whose pool is drained only when that
+        // callback returns. So every chunk read stayed alive until the digest
+        // was done: hashing the system image -- 2 GB in the v12 manifest --
+        // held 2 GB of it at once. On a 3 or 4 GB phone that is past the jetsam
+        // limit, so the app was killed with no crash report at the moment the
+        // progress bar reached the end, one line before "download complete;
+        // installing", and the next launch deleted the staged file and started
+        // over. With the pool the peak is one 4 MiB chunk.
+        var more = true
+        while more {
+            more = autoreleasepool { () -> Bool in
+                guard let chunk = try? handle.read(upToCount: 4 << 20), !chunk.isEmpty else { return false }
+                writer.update(chunk)
+                meter.add(chunk.count)
+                return true
+            }
         }
+        meter.done()
         return writer.finish()
     }
 }

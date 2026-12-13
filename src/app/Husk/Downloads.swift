@@ -647,7 +647,15 @@ final class BackgroundDownloadDelegate: NSObject, URLSessionDownloadDelegate {
                 guard let out = try? FileHandle(forWritingTo: part), let inp = try? FileHandle(forReadingFrom: location) else { throw CocoaError(.fileWriteUnknown) }
                 try out.truncate(atOffset: UInt64(tag.offset))
                 try out.seekToEnd()
-                while let chunk = try inp.read(upToCount: 8 << 20), !chunk.isEmpty { try out.write(contentsOf: chunk) }
+                // A pool per chunk, so the autoreleased NSData from read(upToCount:) is freed per chunk, not when the
+                // whole file is done (see DigestWriter.ofFile; #251, #282).
+                var more = true
+                while more {
+                    more = try autoreleasepool { () throws -> Bool in
+                        guard let chunk = try inp.read(upToCount: 8 << 20), !chunk.isEmpty else { return false }
+                        try out.write(contentsOf: chunk); return true
+                    }
+                }
                 try out.close(); try inp.close()
             } else if status == 200 || (status == 206 && tag.offset == 0) {
                 try? fm.removeItem(at: part)

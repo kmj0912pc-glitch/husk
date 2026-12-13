@@ -523,11 +523,17 @@ final class GuestBridge {
         try writeAll(fd, Data(command.utf8))
 
         var sent = 0
-        while sent < size {
-            guard let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty else { break }
-            try writeAll(fd, chunk)
-            sent += chunk.count
-            progress(Double(sent) / Double(size))
+        // A pool per chunk, so the autoreleased NSData from read(upToCount:) is freed per chunk, not when the whole
+        // file is done (see DigestWriter.ofFile; #251, #282). An APK can be gigabytes.
+        var more = true
+        while more, sent < size {
+            more = try autoreleasepool { () throws -> Bool in
+                guard let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty else { return false }
+                try writeAll(fd, chunk)
+                sent += chunk.count
+                progress(Double(sent) / Double(size))
+                return true
+            }
         }
         if sent != size {
             dropControl("sent \(sent) of \(size) bytes; the stream is out of step")

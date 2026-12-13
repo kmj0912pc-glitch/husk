@@ -800,31 +800,43 @@ final class GuestImage: ObservableObject {
         let outBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
         defer { outBuf.deallocate() }
         var finished = false
+        var meter = HuskLog.StreamMeter("gunzip \(src.lastPathComponent)")
 
+        // One autorelease pool per chunk, for the reason DigestWriter.ofFile
+        // gives (#251, #282, #75): input.read(upToCount:) returns autoreleased
+        // NSData, and this runs to the end inside a single GCD block or
+        // URLSession callback. Without the pool all two gigabytes of compressed
+        // input read here stayed in memory until the unpack finished, which no
+        // phone has room for -- the snapshot step was the second place the
+        // first Android download died.
         while !finished {
-            let data = try input.read(upToCount: chunk) ?? Data()
-            let last = data.isEmpty
-            try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                stream.src_ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    ?? UnsafePointer<UInt8>(bitPattern: 1)!
-                stream.src_size = data.count
-                repeat {
-                    stream.dst_ptr = outBuf
-                    stream.dst_size = chunk
-                    let st = compression_stream_process(&stream, last ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
-                    let produced = chunk - stream.dst_size
-                    if produced > 0 {
-                        try output.write(contentsOf: Data(bytes: outBuf, count: produced))
-                    }
-                    if st == COMPRESSION_STATUS_END { finished = true; break }
-                    if st == COMPRESSION_STATUS_ERROR {
-                        throw NSError(domain: "husk", code: 3, userInfo:
-                            [NSLocalizedDescriptionKey: "inflate failed"])
-                    }
-                } while stream.src_size > 0 || (last && !finished)
+            try autoreleasepool { () throws -> Void in
+                let data = try input.read(upToCount: chunk) ?? Data()
+                let last = data.isEmpty
+                try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    stream.src_ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                        ?? UnsafePointer<UInt8>(bitPattern: 1)!
+                    stream.src_size = data.count
+                    repeat {
+                        stream.dst_ptr = outBuf
+                        stream.dst_size = chunk
+                        let st = compression_stream_process(&stream, last ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+                        let produced = chunk - stream.dst_size
+                        if produced > 0 {
+                            try output.write(contentsOf: Data(bytes: outBuf, count: produced))
+                        }
+                        if st == COMPRESSION_STATUS_END { finished = true; break }
+                        if st == COMPRESSION_STATUS_ERROR {
+                            throw NSError(domain: "husk", code: 3, userInfo:
+                                [NSLocalizedDescriptionKey: "inflate failed"])
+                        }
+                    } while stream.src_size > 0 || (last && !finished)
+                }
+                meter.add(data.count)
+                if last { finished = true }
             }
-            if last { finished = true }
         }
+        meter.done()
     }
 
     func cancel() {
@@ -929,6 +941,13 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     weak var owner: GuestImage?
     init(owner: GuestImage) { self.owner = owner }
 
+    /// Bytes last passed to the progress bar. URLSession reports every few
+    /// dozen kilobytes, and each report was a main-actor Task and a redraw of
+    /// the Android page: tens of thousands of them over two gigabytes, queued
+    /// faster than a small phone's main thread drains them while the download
+    /// is all it is doing. A 4 MiB step is a smooth bar at a fraction of that.
+    private var reported: Int64 = 0
+
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         // A download task reports "finished" for any completed HTTP exchange,
@@ -963,6 +982,11 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         // Hashed here rather than on the main actor: this delegate callback is
         // already off the main thread, and a gigabyte is not something to digest
         // while the UI waits.
+        //
+        // Logged first, because this is where the first download used to die
+        // (#251, #282, #75): a log that ends here or inside "sha256 ..." lines
+        // means the digest, not the network, was what the phone could not afford.
+        HuskLog.log("guest", "download received; verifying before install")
         let digest = DigestWriter.ofFile(at: stable.path)
         Task { @MainActor in self.owner?.finished(tempURL: stable, digest: digest) }
     }
@@ -970,6 +994,9 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesWritten - reported >= 4 << 20
+              || totalBytesWritten == totalBytesExpectedToWrite else { return }
+        reported = totalBytesWritten
         Task { @MainActor in
             self.owner?.progressed(received: totalBytesWritten,
                                    total: totalBytesExpectedToWrite)
@@ -1008,6 +1035,8 @@ private final class SnapshotFetcher: NSObject, URLSessionDownloadDelegate {
     /// Bytes belonging to parts already appended, so progress does not restart
     /// at zero every time a part finishes.
     private var bytesDone: Int64 = 0
+    /// Bytes last passed to onProgress.
+    private var reported: Int64 = 0
     private var session: URLSession!
 
     init(urls: [URL],
@@ -1064,11 +1093,22 @@ private final class SnapshotFetcher: NSObject, URLSessionDownloadDelegate {
             let output = try FileHandle(forWritingTo: staged)
             defer { try? output.close() }
             try output.seekToEnd()
-            while let chunk = try input.read(upToCount: 4 << 20), !chunk.isEmpty {
-                try output.write(contentsOf: chunk)
-                hasher.update(chunk)
-                bytesDone += Int64(chunk.count)
+            var meter = HuskLog.StreamMeter("join snapshot part \(index + 1)")
+            // A pool per chunk, as in DigestWriter.ofFile (#251, #282, #75):
+            // otherwise each part -- a gigabyte -- stays in memory until this
+            // delegate callback returns.
+            var more = true
+            while more {
+                more = try autoreleasepool { () throws -> Bool in
+                    guard let chunk = try input.read(upToCount: 4 << 20), !chunk.isEmpty else { return false }
+                    try output.write(contentsOf: chunk)
+                    hasher.update(chunk)
+                    bytesDone += Int64(chunk.count)
+                    meter.add(chunk.count)
+                    return true
+                }
             }
+            meter.done()
         } catch {
             fail("could not join snapshot part \(index + 1): \(error.localizedDescription)")
             return
@@ -1088,7 +1128,11 @@ private final class SnapshotFetcher: NSObject, URLSessionDownloadDelegate {
         let estimate = totalBytesExpectedToWrite > 0
             ? bytesDone + totalBytesExpectedToWrite * (remaining + 1)
             : 0
-        onProgress(bytesDone + totalBytesWritten, estimate)
+        // Same 4 MiB step as DownloadDelegate, for the same reason.
+        let got = bytesDone + totalBytesWritten
+        guard got - reported >= 4 << 20 || totalBytesWritten == totalBytesExpectedToWrite else { return }
+        reported = got
+        onProgress(got, estimate)
     }
 
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

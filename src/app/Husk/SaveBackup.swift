@@ -155,13 +155,25 @@ private final class ZipWriter {
         let input = try FileHandle(forReadingFrom: file)
         defer { try? input.close() }
         var crc: UInt32 = 0, size: UInt64 = 0
-        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty { crc = crc32(crc, chunk); size += UInt64(chunk.count) }
+        // Pools per chunk here and below, so the autoreleased NSData from read(upToCount:) is freed per chunk, not when
+        // the whole file is done (see DigestWriter.ofFile; #251, #282).
+        var more = true
+        while more {
+            more = try autoreleasepool { () throws -> Bool in
+                guard let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
+                crc = crc32(crc, chunk); size += UInt64(chunk.count); return true
+            }
+        }
         guard size < 0xFFFF_FFFF, offset < 0xFFFF_FFFF else { throw SaveBackup.Failure("A save file is too large to back up.") }
         try input.seek(toOffset: 0)
         try write(name, size: size, crc: crc) {
             var left = size
-            while left > 0, let chunk = try input.read(upToCount: Int(Swift.min(left, 1 << 20))), !chunk.isEmpty {
-                try self.out.write(contentsOf: chunk); left -= UInt64(chunk.count)
+            var more = true
+            while more, left > 0 {
+                more = try autoreleasepool { () throws -> Bool in
+                    guard let chunk = try input.read(upToCount: Int(Swift.min(left, 1 << 20))), !chunk.isEmpty else { return false }
+                    try self.out.write(contentsOf: chunk); left -= UInt64(chunk.count); return true
+                }
             }
         }
     }
@@ -250,8 +262,10 @@ private final class ZipReader {
         defer { try? out.close() }
         var left = e.size
         while left > 0 {
-            guard let chunk = try file.read(upToCount: Int(min(left, 1 << 20))), !chunk.isEmpty else { throw SaveBackup.Failure("That backup is damaged.") }
-            try out.write(contentsOf: chunk); left -= UInt64(chunk.count)
+            try autoreleasepool { () throws -> Void in
+                guard let chunk = try file.read(upToCount: Int(min(left, 1 << 20))), !chunk.isEmpty else { throw SaveBackup.Failure("That backup is damaged.") }
+                try out.write(contentsOf: chunk); left -= UInt64(chunk.count)
+            }
         }
     }
 
