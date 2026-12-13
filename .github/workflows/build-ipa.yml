@@ -37,6 +37,8 @@ jobs:
           sudo xcode-select -s "$X/Contents/Developer"
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos
+          # Xcode 26 ships without the Metal compiler; Husk/Shaders.metal needs it.
+          xcodebuild -downloadComponent MetalToolchain
 
       # Not from Homebrew: it no longer ships bottles for Intel macOS, so `brew install qemu` compiled QEMU from source
       # and had not finished after half an hour. The release zip is a prebuilt universal binary.
@@ -127,6 +129,15 @@ jobs:
             echo "---- last errors ----"; grep -E "error:" "$RUNNER_TEMP/husk_ipa/build.log" | head -40; exit 1; }
           ls -la Husk.ipa
           shasum -a 256 Husk.ipa
+
+      # The packaging script prints only the error lines; the whole log shows every failing file at once.
+      - name: Upload the build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/husk_ipa/build.log
+          if-no-files-found: ignore
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
