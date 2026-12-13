@@ -38,8 +38,14 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos
 
-      - name: Install xcodegen and qemu-img
-        run: brew install xcodegen qemu
+      # Not from Homebrew: it no longer ships bottles for Intel macOS, so `brew install qemu` compiled QEMU from source
+      # and had not finished after half an hour. The release zip is a prebuilt universal binary.
+      - name: Install xcodegen
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
 
       - name: Cache Rust build
         uses: actions/cache@v4
@@ -78,6 +84,24 @@ jobs:
           bzip2 -c "$A/edk2-aarch64-code.fd" > "$BIOS/edk2-aarch64-code.fd.bz2"
           rsync -a "$A/android-system/" build/android-system/
           rsync -a "$A/java-runtime/" build/java-runtime/
+          # The app's pre-build script makes two blank disks with `qemu-img create` (64M UEFI vars, 16G userdata).
+          # The release IPA carries exactly those files, so a stand-in qemu-img hands them over instead of needing
+          # all of QEMU installed just to write two empty qcow2 headers.
+          SEEDS="$RUNNER_TEMP/seeds"; mkdir -p "$SEEDS" "$RUNNER_TEMP/bin"
+          cp "$A/lineage-efi-vars-seed.fd" "$A/lineage-vdb-seed.qcow2" "$SEEDS/"
+          cat > "$RUNNER_TEMP/bin/qemu-img" <<SHIM
+          #!/bin/bash
+          set -e
+          [ "\$1" = create ] || { echo "qemu-img stand-in: only 'create' is supported" >&2; exit 1; }
+          out="\${@: -2:1}"; size="\${@: -1}"
+          case "\$size" in
+            64M) cp "$SEEDS/lineage-efi-vars-seed.fd" "\$out" ;;
+            16G) cp "$SEEDS/lineage-vdb-seed.qcow2" "\$out" ;;
+            *) echo "qemu-img stand-in: no seed for size \$size" >&2; exit 1 ;;
+          esac
+          SHIM
+          chmod +x "$RUNNER_TEMP/bin/qemu-img"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           ls -la build/ios-arm64/lib build/ios-arm64/sysroot/lib guests/phase0
 
       - name: Build the app and package the IPA
