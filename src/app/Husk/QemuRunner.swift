@@ -770,6 +770,19 @@ final class QemuRunner: ObservableObject {
             .appendingPathComponent("husk-ram-failed").path
     }
 
+    /// The shipped snapshot's digest, once this device has given up on it (#251, #282: Start crashed every time).
+    nonisolated var shippedSnapshotRefusedPath: String {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("husk-shipped-snapshot-refused").path
+    }
+    /// Present only while a restore is under way. Still there at the next start means the restore took the app down.
+    nonisolated var snapshotRestoringPath: String {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("husk-snapshot-restoring").path
+    }
+    /// This run decided against the shipped snapshot, so the restore must not be attempted even if the sizes agree.
+    nonisolated(unsafe) static var shippedSnapshotRefused = false
+
     private func readInt(_ path: String) -> Int? {
         guard let t = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
         return Int(t.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -919,12 +932,51 @@ final class QemuRunner: ObservableObject {
     private func guestMemoryMiB() -> Int {
         // Same reasoning as the resolution: the shipped snapshot was saved with
         // exactly this much RAM, and QEMU rejects a restore that differs by a
-        // byte. No probing, no stepping down -- this number or nothing.
+        // byte. No stepping down -- this number or a cold boot.
+        //
+        // But not this number unchecked. Without the probing the cold path does,
+        // a device that cannot hold the pinned size -- a SideStore install signed
+        // by a personal team, which cannot carry extended-virtual-addressing
+        // (#309), or a phone whose RAM file falls back to anonymous memory --
+        // died at Start on every launch straight after "Download Android"
+        // finished, with nothing remembered to make the next attempt different.
+        // So the pinned size has to map the way QEMU will map it, must not be a
+        // size that has already killed qemu_init here, and the snapshot must not
+        // have taken the app down while it was being restored. Failing any of
+        // those, this device boots cold at the size it can hold: the restore
+        // below only runs when the size matches the pin, so nothing else changes.
         if GuestImage.shared.hasShippedSnapshot {
             let mib = GuestImage.shared.snapshotPins.mib
-            QemuRunner.shared.lastGuestMiB = mib
-            HuskLog.log("qemu", "using the shipped snapshot: guest pinned to \(mib) MiB")
-            return mib
+            let digest = GuestImage.shared.installedSnapshotDigest ?? "unrecorded"
+            let refused = (try? String(contentsOfFile: shippedSnapshotRefusedPath, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var why: String?
+            if refused == digest {
+                why = "it was refused on this device before"
+            } else if FileManager.default.fileExists(atPath: snapshotRestoringPath) {
+                why = "the last restore of it never finished"
+            } else if readInt(ramAttemptPath) == mib, readInt(ramProvenPath) != mib {
+                why = "the last launch at \(mib) MiB never got past qemu_init"
+            } else if let failed = readInt(ramFailedPath), failed <= mib {
+                why = "\(failed) MiB is known to fail on this device"
+            } else if !ramFileReady {
+                why = "guest RAM cannot be file-backed, and \(mib) MiB of anonymous memory would be jetsammed"
+            } else if largestMappableMiB([mib]) == nil {
+                why = "\(mib) MiB cannot be mapped in this process"
+            }
+            if let why {
+                try? FileManager.default.removeItem(atPath: snapshotRestoringPath)
+                try? digest.write(toFile: shippedSnapshotRefusedPath, atomically: true, encoding: .utf8)
+                QemuRunner.shippedSnapshotRefused = true
+                HuskLog.log("qemu", "not using the shipped snapshot: \(why); "
+                                  + "booting Android cold at a size this device can hold")
+            } else {
+                QemuRunner.shippedSnapshotRefused = false
+                QemuRunner.shared.lastGuestMiB = mib
+                try? String(mib).write(toFile: ramAttemptPath, atomically: true, encoding: .utf8)
+                HuskLog.log("qemu", "using the shipped snapshot: guest pinned to \(mib) MiB")
+                return mib
+            }
         }
 
         // A snapshot pins the size. Restoring into a differently sized machine
@@ -1457,7 +1509,8 @@ final class QemuRunner: ObservableObject {
         // while a locally saved one records the guest size it was taken at.
         let snapshotFits: Bool
         if GuestImage.shared.hasShippedSnapshot {
-            snapshotFits = (QemuRunner.shared.lastGuestMiB == GuestImage.shared.snapshotPins.mib)
+            snapshotFits = !QemuRunner.shippedSnapshotRefused
+                && (QemuRunner.shared.lastGuestMiB == GuestImage.shared.snapshotPins.mib)
         } else {
             snapshotFits = (try? String(contentsOfFile: snapshotSizePath, encoding: .utf8))
                 .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -1482,7 +1535,16 @@ final class QemuRunner: ObservableObject {
             HuskLog.log("qemu", "saved machine is a \(haveDisplay) machine and this one is "
                               + "\(wantDisplay); booting cold and saving a new one")
         }
+        // Marked for the length of the restore, so that one which takes the app down is not tried again (see
+        // guestMemoryMiB). Only the shipped snapshot is marked: a locally saved one is this device's own.
+        let markRestore = snapshotFits && displayFits && GuestImage.shared.hasShippedSnapshot
+        if markRestore {
+            FileManager.default.createFile(atPath: QemuRunner.shared.snapshotRestoringPath, contents: nil)
+        }
         let restored = snapshotFits && displayFits && husk_snapshot_load_at_startup()
+        if markRestore {
+            try? FileManager.default.removeItem(atPath: QemuRunner.shared.snapshotRestoringPath)
+        }
         HuskLog.log("qemu", restored
             ? "restored a saved machine -- Android is already booted"
             : "no saved machine; booting Android from cold")
